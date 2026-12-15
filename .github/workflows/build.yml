@@ -1,1 +1,79 @@
+name: Build and Release MultiKaTalkFix
 
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos (Linux toolchain & iOS SDK)
+        run: |
+          set -euo pipefail
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Read package version
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -i '^Version:' control | head -n1 | cut -d':' -f2- | xargs)
+          echo "version=${VERSION:-2.0.0}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Rootful DEB and standalone dylib
+        run: |
+          set -euo pipefail
+          make clean
+          make package FINALPACKAGE=1
+          mkdir -p dist
+          DYLIB_PATH=$(find .theos/obj -name "MultiKaTalkFix.dylib" -type f | head -n1)
+          if [ -z "$DYLIB_PATH" ]; then
+            echo "::error::MultiKaTalkFix.dylib build output not found"
+            exit 1
+          fi
+          cp "$DYLIB_PATH" dist/MultiKaTalkFix.dylib
+
+      - name: Build Rootless DEB
+        run: |
+          set -euo pipefail
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: List outputs
+        run: ls -lh dist/MultiKaTalkFix.dylib packages/*.deb
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiKaTalkFix-outputs
+          path: |
+            dist/MultiKaTalkFix.dylib
+            packages/*.deb
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}-build.${{ github.run_number }}
+          name: MultiKaTalkFix ${{ steps.meta.outputs.version }} (Build ${{ github.run_number }})
+          target_commitish: ${{ github.sha }}
+          files: |
+            dist/MultiKaTalkFix.dylib
+            packages/*.deb
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          generate_release_notes: true
+          make_latest: true
