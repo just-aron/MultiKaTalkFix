@@ -2,6 +2,9 @@ name: Build and Release MultiKaTalkFix
 
 on:
   push:
+    branches:
+      - main
+      - master
   pull_request:
   workflow_dispatch:
 
@@ -16,7 +19,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-            - name: Install Theos (Linux toolchain & iOS SDK)
+      - name: Install Theos (Linux toolchain & iOS SDK)
         run: |
           set -euo pipefail
           rm -rf "$HOME/theos" /tmp/theos-sdks
