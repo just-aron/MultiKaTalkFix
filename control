@@ -1,0 +1,8 @@
+Package: com.custom.multikatalkfix
+Name: MultiKaTalkFix
+Version: 2.0.0
+Architecture: iphoneos-arm
+Description: Sideload compatibility fix for KakaoTalk (Keychain Access Group, App Group container, AppGroupUserDefaults, Siri).
+Maintainer: custom
+Author: custom
+Section: Tweaks
