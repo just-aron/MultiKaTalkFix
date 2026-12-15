@@ -119,7 +119,25 @@ static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
     if (![self fileExistsAtPath:targetPath]) {
         [self createDirectoryAtURL:targetURL withIntermediateDirectories:YES attributes:nil error:nil];
     }
+    for (NSString *sub in @[@"Library/Caches", @"Library/Preferences", @"Library/Application Support", @"Documents", @"tmp"]) {
+        NSString *subPath = [targetPath stringByAppendingPathComponent:sub];
+        if (![self fileExistsAtPath:subPath]) {
+            [self createDirectoryAtPath:subPath withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+    }
     return targetURL;
+}
+
+@end
+
+@implementation NSURLSessionConfiguration (MKFAppGroup)
+
+- (void)mkf_setSharedContainerIdentifier:(NSString *)identifier {
+    if (identifier.length && [identifier hasPrefix:@"group."]) {
+        [self mkf_setSharedContainerIdentifier:nil];
+        return;
+    }
+    [self mkf_setSharedContainerIdentifier:identifier];
 }
 
 @end
@@ -183,6 +201,10 @@ static void MultiKaTalkFixInit(void) {
     exchangeInstanceMethod([NSUserDefaults class],
                            @selector(initWithSuiteName:),
                            @selector(initWithMKFSuiteName:));
+
+    exchangeInstanceMethod([NSURLSessionConfiguration class],
+                           @selector(setSharedContainerIdentifier:),
+                           @selector(mkf_setSharedContainerIdentifier:));
 
     Class inPreferences = NSClassFromString(@"INPreferences");
     if (inPreferences) {
