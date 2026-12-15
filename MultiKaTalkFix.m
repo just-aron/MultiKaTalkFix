@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Intents/Intents.h>
 #import <Security/Security.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 #import "fishhook.h"
 
@@ -8,10 +9,6 @@ static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef query, CFTypeRef *re
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef attributes, CFTypeRef *result);
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate);
 static OSStatus (*orig_SecItemDelete)(CFDictionaryRef query);
-
-static NSURL *(*orig_containerURLForGroup)(id self, SEL _cmd, NSString *groupIdentifier);
-static id (*orig_initWithSuiteName)(id self, SEL _cmd, NSString *suitename);
-static INSiriAuthorizationStatus (*orig_siriAuthorizationStatus)(id self, SEL _cmd);
 
 static NSString *gAppKeychainAccessGroup = nil;
 
@@ -55,16 +52,11 @@ static NSString *resolveCurrentAccessGroup(void) {
     return gAppKeychainAccessGroup;
 }
 
-static CFDictionaryRef copyRewrittenSecDictionary(CFDictionaryRef dict, BOOL forceReplaceGroup) {
+static CFDictionaryRef copyRewrittenSecDictionary(CFDictionaryRef dict) {
     if (!dict) return NULL;
 
     NSString *targetGroup = resolveCurrentAccessGroup();
-    if (!targetGroup.length) {
-        return (CFDictionaryRef)CFRetain(dict);
-    }
-
-    BOOL hasGroupKey = CFDictionaryContainsKey(dict, kSecAttrAccessGroup);
-    if (!hasGroupKey && !forceReplaceGroup) {
+    if (!targetGroup.length || !CFDictionaryContainsKey(dict, kSecAttrAccessGroup)) {
         return (CFDictionaryRef)CFRetain(dict);
     }
 
@@ -73,29 +65,30 @@ static CFDictionaryRef copyRewrittenSecDictionary(CFDictionaryRef dict, BOOL for
         return (CFDictionaryRef)CFRetain(dict);
     }
 
-    if (hasGroupKey) {
-        CFDictionarySetValue(mutable, kSecAttrAccessGroup, (__bridge const void *)targetGroup);
-    }
+    CFDictionarySetValue(mutable, kSecAttrAccessGroup, (__bridge const void *)targetGroup);
     return mutable;
 }
 
 static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-    CFDictionaryRef fixed = copyRewrittenSecDictionary(query, NO);
+    if (!orig_SecItemCopyMatching) return errSecUnimplemented;
+    CFDictionaryRef fixed = copyRewrittenSecDictionary(query);
     OSStatus status = orig_SecItemCopyMatching(fixed ?: query, result);
     if (fixed) CFRelease(fixed);
     return status;
 }
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
-    CFDictionaryRef fixed = copyRewrittenSecDictionary(attributes, NO);
+    if (!orig_SecItemAdd) return errSecUnimplemented;
+    CFDictionaryRef fixed = copyRewrittenSecDictionary(attributes);
     OSStatus status = orig_SecItemAdd(fixed ?: attributes, result);
     if (fixed) CFRelease(fixed);
     return status;
 }
 
 static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
-    CFDictionaryRef fixedQuery = copyRewrittenSecDictionary(query, NO);
-    CFDictionaryRef fixedAttrs = copyRewrittenSecDictionary(attributesToUpdate, NO);
+    if (!orig_SecItemUpdate) return errSecUnimplemented;
+    CFDictionaryRef fixedQuery = copyRewrittenSecDictionary(query);
+    CFDictionaryRef fixedAttrs = copyRewrittenSecDictionary(attributesToUpdate);
     OSStatus status = orig_SecItemUpdate(fixedQuery ?: query, fixedAttrs ?: attributesToUpdate);
     if (fixedQuery) CFRelease(fixedQuery);
     if (fixedAttrs) CFRelease(fixedAttrs);
@@ -103,15 +96,18 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrib
 }
 
 static OSStatus hook_SecItemDelete(CFDictionaryRef query) {
-    CFDictionaryRef fixed = copyRewrittenSecDictionary(query, NO);
+    if (!orig_SecItemDelete) return errSecUnimplemented;
+    CFDictionaryRef fixed = copyRewrittenSecDictionary(query);
     OSStatus status = orig_SecItemDelete(fixed ?: query);
     if (fixed) CFRelease(fixed);
     return status;
 }
 
-static NSURL *hook_containerURLForSecurityApplicationGroupIdentifier(id self, SEL _cmd, NSString *groupIdentifier) {
+@implementation NSFileManager (MKFAppGroup)
+
+- (NSURL *)mkf_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
     if (!groupIdentifier.length) {
-        return orig_containerURLForGroup ? orig_containerURLForGroup(self, _cmd, groupIdentifier) : nil;
+        return [self mkf_containerURLForSecurityApplicationGroupIdentifier:groupIdentifier];
     }
 
     NSString *sanitized = [[groupIdentifier stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
@@ -120,77 +116,79 @@ static NSURL *hook_containerURLForSecurityApplicationGroupIdentifier(id self, SE
     NSString *targetPath = [base stringByAppendingPathComponent:sanitized];
     NSURL *targetURL = [NSURL fileURLWithPath:targetPath isDirectory:YES];
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:targetPath]) {
-        [fm createDirectoryAtURL:targetURL withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![self fileExistsAtPath:targetPath]) {
+        [self createDirectoryAtURL:targetURL withIntermediateDirectories:YES attributes:nil error:nil];
     }
     return targetURL;
 }
 
-static id hook_initWithSuiteName(id self, SEL _cmd, NSString *suitename) {
+@end
+
+@implementation NSUserDefaults (MKFAppGroup)
+
+- (instancetype)initWithMKFSuiteName:(NSString *)suitename {
     if (suitename.length && [suitename hasPrefix:@"group."]) {
         NSString *bundleID = [NSBundle mainBundle].bundleIdentifier ?: @"app.sideload";
         NSString *localSuite = [NSString stringWithFormat:@"%@.fakegroup.%@", bundleID, suitename];
-        return orig_initWithSuiteName(self, _cmd, localSuite);
+        return [self initWithMKFSuiteName:localSuite];
     }
-    return orig_initWithSuiteName(self, _cmd, suitename);
+    return [self initWithMKFSuiteName:suitename];
 }
 
-static INSiriAuthorizationStatus hook_siriAuthorizationStatus(id self, SEL _cmd) {
+@end
+
+@implementation INPreferences (MKFSiri)
+
++ (INSiriAuthorizationStatus)mkf_siriAuthorizationStatus {
     return INSiriAuthorizationStatusDenied;
 }
 
-static void swizzleInstanceMethod(Class cls, SEL selector, IMP replacement, IMP *originalOut) {
+@end
+
+static void exchangeInstanceMethod(Class cls, SEL originalSel, SEL swizzledSel) {
     if (!cls) return;
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method) return;
-    if (originalOut) {
-        *originalOut = method_getImplementation(method);
-    }
-    if (!class_addMethod(cls, selector, replacement, method_getTypeEncoding(method))) {
-        method_setImplementation(method, replacement);
-    }
+    Method originalMethod = class_getInstanceMethod(cls, originalSel);
+    Method swizzledMethod = class_getInstanceMethod(cls, swizzledSel);
+    if (!originalMethod || !swizzledMethod) return;
+    method_exchangeImplementations(originalMethod, swizzledMethod);
 }
 
-static void swizzleClassMethod(Class cls, SEL selector, IMP replacement, IMP *originalOut) {
+static void exchangeClassMethod(Class cls, SEL originalSel, SEL swizzledSel) {
     if (!cls) return;
-    Class metaCls = object_getClass(cls);
-    Method method = class_getClassMethod(cls, selector);
-    if (!method || !metaCls) return;
-    if (originalOut) {
-        *originalOut = method_getImplementation(method);
-    }
-    if (!class_addMethod(metaCls, selector, replacement, method_getTypeEncoding(method))) {
-        method_setImplementation(method, replacement);
-    }
+    Method originalMethod = class_getClassMethod(cls, originalSel);
+    Method swizzledMethod = class_getClassMethod(cls, swizzledSel);
+    if (!originalMethod || !swizzledMethod) return;
+    method_exchangeImplementations(originalMethod, swizzledMethod);
 }
 
 __attribute__((constructor))
 static void MultiKaTalkFixInit(void) {
+    orig_SecItemCopyMatching = dlsym(RTLD_DEFAULT, "SecItemCopyMatching");
+    orig_SecItemAdd          = dlsym(RTLD_DEFAULT, "SecItemAdd");
+    orig_SecItemUpdate       = dlsym(RTLD_DEFAULT, "SecItemUpdate");
+    orig_SecItemDelete       = dlsym(RTLD_DEFAULT, "SecItemDelete");
+
     struct rebinding rebindings[] = {
-        {"SecItemCopyMatching", (void *)hook_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching},
-        {"SecItemAdd",          (void *)hook_SecItemAdd,          (void **)&orig_SecItemAdd},
-        {"SecItemUpdate",       (void *)hook_SecItemUpdate,       (void **)&orig_SecItemUpdate},
-        {"SecItemDelete",       (void *)hook_SecItemDelete,       (void **)&orig_SecItemDelete},
+        {"SecItemCopyMatching", (void *)hook_SecItemCopyMatching, NULL},
+        {"SecItemAdd",          (void *)hook_SecItemAdd,          NULL},
+        {"SecItemUpdate",       (void *)hook_SecItemUpdate,       NULL},
+        {"SecItemDelete",       (void *)hook_SecItemDelete,       NULL},
     };
     rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
 
-    swizzleInstanceMethod([NSFileManager class],
-                          @selector(containerURLForSecurityApplicationGroupIdentifier:),
-                          (IMP)hook_containerURLForSecurityApplicationGroupIdentifier,
-                          (IMP *)&orig_containerURLForGroup);
+    exchangeInstanceMethod([NSFileManager class],
+                           @selector(containerURLForSecurityApplicationGroupIdentifier:),
+                           @selector(mkf_containerURLForSecurityApplicationGroupIdentifier:));
 
-    swizzleInstanceMethod([NSUserDefaults class],
-                          @selector(initWithSuiteName:),
-                          (IMP)hook_initWithSuiteName,
-                          (IMP *)&orig_initWithSuiteName);
+    exchangeInstanceMethod([NSUserDefaults class],
+                           @selector(initWithSuiteName:),
+                           @selector(initWithMKFSuiteName:));
 
     Class inPreferences = NSClassFromString(@"INPreferences");
     if (inPreferences) {
-        swizzleClassMethod(inPreferences,
-                           @selector(siriAuthorizationStatus),
-                           (IMP)hook_siriAuthorizationStatus,
-                           (IMP *)&orig_siriAuthorizationStatus);
+        exchangeClassMethod(inPreferences,
+                            @selector(siriAuthorizationStatus),
+                            @selector(mkf_siriAuthorizationStatus));
     }
 
     NSLog(@"[MultiKaTalkFix] Loaded (Keychain + AppGroup + AppGroupUserDefaults + Siri)");
